@@ -1,0 +1,10 @@
+build/
+managed_components/
+sdkconfig
+sdkconfig.old
+esphome/zectrix_bridge.yaml
+sim/build/
+sim/output/
+.DS_Store
+__pycache__/
+*.pyc

@@ -1,0 +1,55 @@
+# Add this trigger-based template sensor to your Home Assistant `configuration.yaml`
+# (under `template:`) or include it in your templates file.
+#
+# It polls `weather.openweathermap` every 30 minutes (and on HA startup) and
+# packs 5 hourly slots (+2h spacing) + 3 daily slots into a compact string:
+#   H:<hour>,<cond>,<temp>,<pop>;...|D:<weekday>,<cond>,<hi>,<lo>,<pop>;...
+# where weekday is 0=SUN..6=SAT and <cond> is the OpenWeatherMap condition name.
+
+template:
+  - trigger:
+      - trigger: time_pattern
+        minutes: "/30"
+      - trigger: homeassistant
+        event: start
+    action:
+      - action: weather.get_forecasts
+        target:
+          entity_id: weather.openweathermap
+        data:
+          type: hourly
+        response_variable: hourly_resp
+      - action: weather.get_forecasts
+        target:
+          entity_id: weather.openweathermap
+        data:
+          type: daily
+        response_variable: daily_resp
+    sensor:
+      - name: "Zectrix Forecast Data"
+        unique_id: zectrix_forecast_data
+        state: >
+          {% set h_list = hourly_resp['weather.openweathermap'].forecast | default([]) %}
+          {% set d_list = daily_resp['weather.openweathermap'].forecast | default([]) %}
+          {% set h_ns = namespace(items=[]) %}
+          {% for idx in [1, 3, 5, 7, 9] %}
+            {% if idx < (h_list | length) %}
+              {% set f = h_list[idx] %}
+              {% set hr = as_local(as_datetime(f.datetime)).hour %}
+              {% set t = (f.temperature | round(0) | int) %}
+              {% set p = (f.precipitation_probability | default(0) | round(0) | int) %}
+              {% set h_ns.items = h_ns.items + [hr ~ ',' ~ f.condition ~ ',' ~ t ~ ',' ~ p] %}
+            {% endif %}
+          {% endfor %}
+          {% set d_ns = namespace(items=[]) %}
+          {% for idx in [1, 2, 3] %}
+            {% if idx < (d_list | length) %}
+              {% set f = d_list[idx] %}
+              {% set wd = (as_local(as_datetime(f.datetime)).strftime('%w') | int) %}
+              {% set hi = (f.temperature | round(0) | int) %}
+              {% set lo = (f.templow | default(f.temperature) | round(0) | int) %}
+              {% set p = (f.precipitation_probability | default(0) | round(0) | int) %}
+              {% set d_ns.items = d_ns.items + [wd ~ ',' ~ f.condition ~ ',' ~ hi ~ ',' ~ lo ~ ',' ~ p] %}
+            {% endif %}
+          {% endfor %}
+          {{ 'H:' ~ (h_ns.items | join(';')) ~ '|D:' ~ (d_ns.items | join(';')) }}

@@ -1,0 +1,536 @@
+# ESPHome 2025.8+ package (Protocol v4) for an always-on ESP32 bridge
+#
+# Copy this file to /config/esphome/packages/zectrix_bridge.yaml (so ESPHome
+# Device Builder does not list it as a standalone device), replace the
+# Home Assistant entity IDs below with your own sensors, and include it in
+# your bridge node's YAML:
+#
+#   substitutions:
+#     zectrix_note4_mac: "AA:BB:CC:DD:EE:FF"  # Note4 WIFI_STA MAC printed at boot
+#
+#   packages:
+#     zectrix_bridge: !include packages/zectrix_bridge.yaml
+#
+# Note: If your main YAML already defines `time: - platform: homeassistant`,
+# reuse `id: ha_time` instead of declaring it twice.
+
+substitutions:
+  zectrix_note4_mac: "AA:BB:CC:DD:EE:FF"  # Replace with Note4 STA MAC printed at boot
+
+globals:
+  - id: zectrix_last_reply
+    type: std::vector<uint8_t>
+    restore_value: false
+  - id: zectrix_reply_ready
+    type: bool
+    restore_value: false
+    initial_value: "false"
+  - id: zectrix_pending_seq
+    type: int
+    restore_value: false
+    initial_value: "-1"
+  - id: zectrix_pending_cmd_flags
+    type: int
+    restore_value: false
+    initial_value: "0"
+  - id: zectrix_pending_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
+
+time:
+  - platform: homeassistant
+    id: ha_time
+
+espnow:
+  id: zectrix_espnow
+  auto_add_peer: false
+  peers:
+    - ${zectrix_note4_mac}
+  on_receive:
+    - address: ${zectrix_note4_mac}
+      then:
+        - lambda: |-
+            // Validate 14-byte SyncRequest (magic=0x5A34, version=4, CRC16-CCITT)
+            if (size != 14) {
+              ESP_LOGW("zectrix", "Unexpected packet size=%u", (unsigned) size);
+              id(zectrix_reply_ready) = false;
+              return;
+            }
+            const uint16_t magic = (uint16_t) data[0] | ((uint16_t) data[1] << 8);
+            const uint8_t version = data[2];
+            if (magic != 0x5A34 || version != 4) {
+              ESP_LOGW("zectrix", "Bad header magic=0x%04X ver=%u", magic, version);
+              id(zectrix_reply_ready) = false;
+              return;
+            }
+
+            auto crc16_ccitt = [](const uint8_t *buf, size_t len) -> uint16_t {
+              uint16_t crc = 0xFFFF;
+              for (size_t i = 0; i < len; ++i) {
+                crc ^= (uint16_t) buf[i] << 8;
+                for (int b = 0; b < 8; ++b) {
+                  crc = (crc & 0x8000U) ? (uint16_t) ((crc << 1) ^ 0x1021U)
+                                          : (uint16_t) (crc << 1);
+                }
+              }
+              return crc;
+            };
+
+            const uint16_t rx_crc = (uint16_t) data[12] | ((uint16_t) data[13] << 8);
+            if (rx_crc != crc16_ccitt(data, 12)) {
+              ESP_LOGW("zectrix", "CRC mismatch in SyncRequest");
+              id(zectrix_reply_ready) = false;
+              return;
+            }
+
+            // Extract Note4 telemetry
+            const uint8_t seq = data[3];
+            const uint16_t bat_mv = (uint16_t) data[4] | ((uint16_t) data[5] << 8);
+            const uint8_t bat_pct = data[6];
+            const uint8_t charge_flags = data[7];
+            const uint16_t fw_packed = (uint16_t) data[10] | ((uint16_t) data[11] << 8);
+
+            const bool usb_present = (charge_flags & 0x01) != 0;
+            const bool charging = (charge_flags & 0x02) != 0;
+            const bool charge_full = (charge_flags & 0x04) != 0;
+            const bool bat_valid = (charge_flags & 0x08) != 0;
+
+            if (bat_valid) {
+              id(zectrix_battery_voltage).publish_state(bat_mv / 1000.0f);
+            }
+            if (charge_full) {
+              id(zectrix_battery_level).publish_state(100.0f);
+            } else if (!charging && bat_valid) {
+              // Hold the last resting % while actively charging so HA does not spike to 100%.
+              id(zectrix_battery_level).publish_state((float) bat_pct);
+            }
+            id(zectrix_charging).publish_state(charging);
+            id(zectrix_usb_power).publish_state(usb_present);
+            if (info.rx_ctrl != nullptr) {
+              id(zectrix_espnow_rssi).publish_state((float) info.rx_ctrl->rssi);
+            }
+            char fw_buf[16];
+            snprintf(fw_buf, sizeof(fw_buf), "v%u.%u",
+                     (unsigned) ((fw_packed >> 8) & 0xFF),
+                     (unsigned) (fw_packed & 0xFF));
+            id(zectrix_fw_version).publish_state(fw_buf);
+
+            // Build 67-byte v4 SyncResponse (header + sensors + wind + 5 hourly + 3 daily + next_sun + CRC16).
+            // Cache cmd_flags per seq (for 5 s) so ESP-NOW retries keep kCmdEnterOta
+            // instead of clearing it on attempt 2+ after attempt 1's reply was dropped.
+            const uint32_t now_ms = millis();
+            const bool is_retry =
+                (id(zectrix_pending_seq) == (int) seq) &&
+                ((uint32_t) (now_ms - id(zectrix_pending_ms)) < 5000U);
+
+            uint8_t cmd_flags = 0;
+            if (is_retry) {
+              cmd_flags = (uint8_t) id(zectrix_pending_cmd_flags);
+              ESP_LOGD("zectrix", "Retry seq=%u, reusing cmd_flags=0x%02X", seq, cmd_flags);
+            } else {
+              if (id(zectrix_ota_switch).state) {
+                cmd_flags |= 0x01;  // kCmdEnterOta
+                id(zectrix_ota_switch).turn_off();
+                id(zectrix_ota_window_timer).execute();
+              } else {
+                if (id(zectrix_ota_window_timer).is_running()) {
+                  id(zectrix_ota_window_timer).stop();
+                }
+                if (!id(zectrix_ota_active).has_state() || id(zectrix_ota_active).state) {
+                  id(zectrix_ota_active).publish_state(false);
+                }
+              }
+              id(zectrix_pending_seq) = (int) seq;
+              id(zectrix_pending_cmd_flags) = (int) cmd_flags;
+              id(zectrix_pending_ms) = now_ms;
+            }
+
+            auto map_weather = [](const std::string &w) -> uint8_t {
+              if (w == "sunny") return 1;
+              if (w == "clear-night") return 2;
+              if (w == "partlycloudy") return 3;
+              if (w == "cloudy") return 5;
+              if (w == "fog") return 6;
+              if (w == "rainy") return 7;
+              if (w == "pouring") return 8;
+              if (w == "snowy" || w == "snowy-rainy") return 9;
+              if (w == "lightning" || w == "lightning-rainy" || w == "hail") return 10;
+              if (w == "windy" || w == "windy-variant") return 11;
+              return 0;
+            };
+
+            uint8_t weather_code = 0;
+            if (id(ha_weather_condition).has_state()) {
+              weather_code = map_weather(id(ha_weather_condition).state);
+            }
+
+            // Compute UTC epoch and local timezone offset in minutes (handles DST)
+            uint32_t unix_epoch = 0;
+            int16_t tz_offset_min = 0;
+            auto now = id(ha_time).now();
+            if (now.is_valid()) {
+              unix_epoch = (uint32_t) now.timestamp;
+              struct tm utc_tm = {};
+              time_t ts = now.timestamp;
+              gmtime_r(&ts, &utc_tm);
+              int diff = (now.hour * 60 + now.minute) - (utc_tm.tm_hour * 60 + utc_tm.tm_min);
+              if (diff > 720) diff -= 1440;
+              if (diff < -720) diff += 1440;
+              tz_offset_min = (int16_t) diff;
+
+              char ts_buf[24];
+              strftime(ts_buf, sizeof(ts_buf), "%Y-%m-%dT%H:%M:%SZ", &utc_tm);
+              id(zectrix_last_update).publish_state(ts_buf);
+            }
+
+            auto encode_temp = [](esphome::sensor::Sensor *s) -> int16_t {
+              if (!s->has_state() || std::isnan(s->state)) return INT16_MIN;
+              return (int16_t) lroundf(s->state * 10.0f);
+            };
+            auto encode_u16_x10 = [](esphome::sensor::Sensor *s) -> uint16_t {
+              if (!s->has_state() || std::isnan(s->state) || s->state < 0.0f) return 0xFFFF;
+              return (uint16_t) lroundf(s->state * 10.0f);
+            };
+            auto encode_u8_clamped = [](esphome::sensor::Sensor *s) -> uint8_t {
+              if (!s->has_state() || std::isnan(s->state) || s->state < 0.0f) return 0xFF;
+              long v = lroundf(s->state);
+              if (v < 0) v = 0;
+              if (v > 254) v = 254;
+              return (uint8_t) v;
+            };
+            auto encode_deg = [](esphome::sensor::Sensor *s) -> uint16_t {
+              if (!s->has_state() || std::isnan(s->state)) return 0xFFFF;
+              long d = lroundf(s->state);
+              d = ((d % 360L) + 360L) % 360L;
+              return (uint16_t) d;
+            };
+
+            const int16_t in_t = encode_temp(id(ha_indoor_temp));
+            const uint16_t in_h = encode_u16_x10(id(ha_indoor_hum));
+            const int16_t out_t = encode_temp(id(ha_outdoor_temp));
+            const uint16_t out_h = encode_u16_x10(id(ha_outdoor_hum));
+            const int16_t feels = encode_temp(id(ha_feels_like));
+            const uint8_t wind_spd = encode_u8_clamped(id(ha_wind_speed));
+            const uint8_t wind_gust = encode_u8_clamped(id(ha_wind_gust));
+            const uint16_t wind_dir = encode_deg(id(ha_wind_dir));
+
+            const uint8_t sync_min = (uint8_t) lroundf(id(zectrix_sync_interval).state);
+            const uint8_t night_clk_min = 60;
+
+            auto parse_iso_local_min = [&](esphome::text_sensor::TextSensor *ts) -> int {
+              if (!ts->has_state()) return -1;
+              const std::string &s = ts->state;
+              size_t tpos = s.find('T');
+              if (tpos == std::string::npos || tpos + 5 >= s.size()) return -1;
+              int hh = atoi(s.substr(tpos + 1, 2).c_str());
+              int mm = atoi(s.substr(tpos + 4, 2).c_str());
+              if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return -1;
+              int utc_min = hh * 60 + mm;
+              size_t tzp = s.find_first_of("+-Z", tpos + 6);
+              if (tzp != std::string::npos && (s[tzp] == '+' || s[tzp] == '-') && tzp + 5 < s.size()) {
+                int sign = (s[tzp] == '+') ? 1 : -1;
+                int oh = atoi(s.substr(tzp + 1, 2).c_str());
+                int om = atoi(s.substr(tzp + 4, 2).c_str());
+                utc_min -= sign * (oh * 60 + om);
+              }
+              int local_min = (utc_min + tz_offset_min) % 1440;
+              if (local_min < 0) local_min += 1440;
+              return local_min;
+            };
+
+            uint16_t next_sun_packed = 0xFFFF;
+            if (id(ha_sun_state).has_state()) {
+              const bool is_above = (id(ha_sun_state).state == "above_horizon");
+              const bool is_sunrise = !is_above;
+              const int local_min = parse_iso_local_min(
+                  is_sunrise ? id(ha_sun_next_rising) : id(ha_sun_next_setting));
+              if (local_min >= 0 && local_min < 1440) {
+                next_sun_packed = (uint16_t) ((is_sunrise ? 0x8000U : 0x0000U) | (uint16_t) local_min);
+              }
+            }
+
+            std::vector<uint8_t> resp(67, 0);
+            auto put_u16 = [&](size_t off, uint16_t v) {
+              resp[off] = (uint8_t) (v & 0xFF);
+              resp[off + 1] = (uint8_t) ((v >> 8) & 0xFF);
+            };
+            auto put_i16 = [&](size_t off, int16_t v) {
+              put_u16(off, (uint16_t) v);
+            };
+            auto put_u32 = [&](size_t off, uint32_t v) {
+              resp[off] = (uint8_t) (v & 0xFF);
+              resp[off + 1] = (uint8_t) ((v >> 8) & 0xFF);
+              resp[off + 2] = (uint8_t) ((v >> 16) & 0xFF);
+              resp[off + 3] = (uint8_t) ((v >> 24) & 0xFF);
+            };
+
+            put_u16(0, 0x5A34);
+            resp[2] = 4;  // version 4
+            resp[3] = seq;
+            resp[4] = cmd_flags;
+            resp[5] = weather_code;
+            resp[6] = sync_min;
+            resp[7] = night_clk_min;
+            put_u32(8, unix_epoch);
+            put_i16(12, tz_offset_min);
+            put_i16(14, in_t);
+            put_u16(16, in_h);
+            put_i16(18, out_t);
+            put_u16(20, out_h);
+            put_i16(22, feels);
+            resp[24] = wind_spd;
+            resp[25] = wind_gust;
+            put_u16(26, wind_dir);
+
+            // Pre-fill 5 hourly slots [28..47] & 3 daily slots [48..62] with invalid sentinels
+            for (size_t i = 0; i < 5; ++i) {
+              size_t off = 28 + i * 4;
+              resp[off] = 0xFF;
+              resp[off + 1] = 0;
+              resp[off + 2] = (uint8_t) ((int8_t) INT8_MIN);
+              resp[off + 3] = 0xFF;
+            }
+            for (size_t i = 0; i < 3; ++i) {
+              size_t off = 48 + i * 5;
+              resp[off] = 0xFF;
+              resp[off + 1] = 0;
+              resp[off + 2] = (uint8_t) ((int8_t) INT8_MIN);
+              resp[off + 3] = (uint8_t) ((int8_t) INT8_MIN);
+              resp[off + 4] = 0xFF;
+            }
+
+            // Parse "H:h,cond,t,p;...|D:w,cond,hi,lo,p;..." from sensor.zectrix_forecast_data
+            if (id(ha_forecast_data).has_state()) {
+              const std::string &fc = id(ha_forecast_data).state;
+              size_t bar = fc.find('|');
+              std::string h_part = (bar == std::string::npos) ? fc : fc.substr(0, bar);
+              std::string d_part = (bar == std::string::npos) ? "" : fc.substr(bar + 1);
+
+              auto clamp_i8 = [](long v) -> int8_t {
+                if (v < -127) return -127;
+                if (v > 127) return 127;
+                return (int8_t) v;
+              };
+
+              if (h_part.rfind("H:", 0) == 0) {
+                size_t pos = 2, idx = 0;
+                while (idx < 5 && pos < h_part.size()) {
+                  size_t semi = h_part.find(';', pos);
+                  std::string item = (semi == std::string::npos)
+                                         ? h_part.substr(pos)
+                                         : h_part.substr(pos, semi - pos);
+                  size_t c1 = item.find(',');
+                  size_t c2 = (c1 == std::string::npos) ? std::string::npos : item.find(',', c1 + 1);
+                  size_t c3 = (c2 == std::string::npos) ? std::string::npos : item.find(',', c2 + 1);
+                  if (c3 != std::string::npos) {
+                    int hr = atoi(item.substr(0, c1).c_str());
+                    std::string cond = item.substr(c1 + 1, c2 - c1 - 1);
+                    long t = strtol(item.substr(c2 + 1, c3 - c2 - 1).c_str(), nullptr, 10);
+                    int pop = atoi(item.substr(c3 + 1).c_str());
+                    size_t off = 28 + idx * 4;
+                    resp[off] = (uint8_t) (hr >= 0 && hr <= 23 ? hr : 0xFF);
+                    resp[off + 1] = map_weather(cond);
+                    resp[off + 2] = (uint8_t) clamp_i8(t);
+                    resp[off + 3] = (uint8_t) (pop < 0 ? 0 : (pop > 100 ? 100 : pop));
+                  }
+                  ++idx;
+                  if (semi == std::string::npos) break;
+                  pos = semi + 1;
+                }
+              }
+
+              if (d_part.rfind("D:", 0) == 0) {
+                size_t pos = 2, idx = 0;
+                while (idx < 3 && pos < d_part.size()) {
+                  size_t semi = d_part.find(';', pos);
+                  std::string item = (semi == std::string::npos)
+                                         ? d_part.substr(pos)
+                                         : d_part.substr(pos, semi - pos);
+                  size_t c1 = item.find(',');
+                  size_t c2 = (c1 == std::string::npos) ? std::string::npos : item.find(',', c1 + 1);
+                  size_t c3 = (c2 == std::string::npos) ? std::string::npos : item.find(',', c2 + 1);
+                  size_t c4 = (c3 == std::string::npos) ? std::string::npos : item.find(',', c3 + 1);
+                  if (c4 != std::string::npos) {
+                    int wd = atoi(item.substr(0, c1).c_str());
+                    std::string cond = item.substr(c1 + 1, c2 - c1 - 1);
+                    long hi = strtol(item.substr(c2 + 1, c3 - c2 - 1).c_str(), nullptr, 10);
+                    long lo = strtol(item.substr(c3 + 1, c4 - c3 - 1).c_str(), nullptr, 10);
+                    int pop = atoi(item.substr(c4 + 1).c_str());
+                    size_t off = 48 + idx * 5;
+                    resp[off] = (uint8_t) (wd >= 0 && wd <= 6 ? wd : 0xFF);
+                    resp[off + 1] = map_weather(cond);
+                    resp[off + 2] = (uint8_t) clamp_i8(hi);
+                    resp[off + 3] = (uint8_t) clamp_i8(lo);
+                    resp[off + 4] = (uint8_t) (pop < 0 ? 0 : (pop > 100 ? 100 : pop));
+                  }
+                  ++idx;
+                  if (semi == std::string::npos) break;
+                  pos = semi + 1;
+                }
+              }
+            }
+
+            put_u16(63, next_sun_packed);
+            const uint16_t tx_crc = crc16_ccitt(resp.data(), 65);
+            put_u16(65, tx_crc);
+
+            id(zectrix_last_reply) = resp;
+            id(zectrix_reply_ready) = true;
+
+        - if:
+            condition:
+              lambda: "return id(zectrix_reply_ready);"
+            then:
+              - espnow.send:
+                  address: ${zectrix_note4_mac}
+                  data: !lambda "return id(zectrix_last_reply);"
+
+# ---------------------------------------------------------------------------
+# Home Assistant Entities Pulled for Note4 (replace with your own entity IDs)
+# ---------------------------------------------------------------------------
+sensor:
+  - platform: homeassistant
+    id: ha_indoor_temp
+    entity_id: sensor.indoor_temperature
+    internal: true
+
+  - platform: homeassistant
+    id: ha_indoor_hum
+    entity_id: sensor.indoor_humidity
+    internal: true
+
+  - platform: homeassistant
+    id: ha_outdoor_temp
+    entity_id: sensor.outdoor_temperature
+    internal: true
+
+  - platform: homeassistant
+    id: ha_outdoor_hum
+    entity_id: sensor.outdoor_humidity
+    internal: true
+
+  - platform: homeassistant
+    id: ha_feels_like
+    entity_id: sensor.outdoor_feels_like
+    internal: true
+
+  - platform: homeassistant
+    id: ha_wind_speed
+    entity_id: sensor.wind_speed
+    internal: true
+
+  - platform: homeassistant
+    id: ha_wind_gust
+    entity_id: sensor.wind_gust
+    internal: true
+
+  - platform: homeassistant
+    id: ha_wind_dir
+    entity_id: sensor.wind_direction_10m_avg
+    internal: true
+
+  # Note4 Telemetry Exposed to Home Assistant
+  - platform: template
+    name: "Zectrix Note4 Battery Voltage"
+    id: zectrix_battery_voltage
+    unit_of_measurement: "V"
+    device_class: voltage
+    state_class: measurement
+    accuracy_decimals: 2
+
+  - platform: template
+    name: "Zectrix Note4 Battery Level"
+    id: zectrix_battery_level
+    unit_of_measurement: "%"
+    device_class: battery
+    state_class: measurement
+    accuracy_decimals: 0
+
+  - platform: template
+    name: "Zectrix Note4 ESP-NOW RSSI"
+    id: zectrix_espnow_rssi
+    unit_of_measurement: "dBm"
+    device_class: signal_strength
+    state_class: measurement
+    accuracy_decimals: 0
+
+binary_sensor:
+  - platform: template
+    name: "Zectrix Note4 Charging"
+    id: zectrix_charging
+    device_class: battery_charging
+
+  - platform: template
+    name: "Zectrix Note4 USB Power"
+    id: zectrix_usb_power
+    device_class: plug
+
+  - platform: template
+    name: "Zectrix Note4 OTA Active"
+    id: zectrix_ota_active
+    device_class: running
+
+script:
+  - id: zectrix_ota_window_timer
+    mode: restart
+    then:
+      - lambda: 'id(zectrix_ota_active).publish_state(true);'
+      - delay: 5min
+      - lambda: 'id(zectrix_ota_active).publish_state(false);'
+
+text_sensor:
+  - platform: homeassistant
+    id: ha_weather_condition
+    entity_id: weather.openweathermap
+    internal: true
+
+  - platform: homeassistant
+    id: ha_forecast_data
+    entity_id: sensor.zectrix_forecast_data
+    internal: true
+
+  - platform: homeassistant
+    id: ha_sun_state
+    entity_id: sun.sun
+    internal: true
+
+  - platform: homeassistant
+    id: ha_sun_next_rising
+    entity_id: sensor.sun_next_rising
+    internal: true
+
+  - platform: homeassistant
+    id: ha_sun_next_setting
+    entity_id: sensor.sun_next_setting
+    internal: true
+
+  - platform: template
+    name: "Zectrix Note4 Firmware"
+    id: zectrix_fw_version
+
+  - platform: template
+    name: "Zectrix Note4 Last Update"
+    id: zectrix_last_update
+    device_class: timestamp
+    entity_category: diagnostic
+    icon: "mdi:clock-check-outline"
+
+switch:
+  - platform: template
+    name: "Zectrix Note4 Wi-Fi OTA Mode"
+    id: zectrix_ota_switch
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+
+number:
+  - platform: template
+    name: "Zectrix Note4 Sync Interval"
+    id: zectrix_sync_interval
+    min_value: 5
+    max_value: 120
+    step: 5
+    initial_value: 30
+    unit_of_measurement: "min"
+    optimistic: true
+    restore_value: true
