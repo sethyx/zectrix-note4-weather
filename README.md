@@ -14,11 +14,15 @@ All previews below are rendered directly from the C++ firmware UI engine, upscal
 
 | Main Screen (Day) | Main Screen (Winter Night / Low Battery) |
 | :---: | :---: |
-| ![Main screen daytime](docs/images/main_sunny.png) | ![Main screen winter night](docs/images/main_winter_night.png) |
+| <img src="docs/images/main_sunny.png" alt="Main screen daytime" width="400"> | <img src="docs/images/main_winter_night.png" alt="Main screen winter night" width="400"> |
 
 | Forecast Screen (5 Hourly + 3 Daily) | Wi-Fi Push OTA Mode |
 | :---: | :---: |
-| ![Forecast screen](docs/images/forecast.png) | ![OTA mode screen](docs/images/ota_mode.png) |
+| <img src="docs/images/forecast.png" alt="Forecast screen" width="400"> | <img src="docs/images/ota_mode.png" alt="OTA mode screen" width="400"> |
+
+| Away Mode |
+| :---: |
+| <img src="docs/images/away_mode.png" alt="Away mode screen" width="400"> |
 
 ### Design Highlights
 - **Home & Garden layout:** House silhouette frames indoor temperature & humidity; tree silhouette frames outdoor temperature, humidity, and bold `Feels` line (hidden automatically when equal to actual temperature, shifting outdoor values down to align with indoor).
