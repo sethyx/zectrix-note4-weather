@@ -204,6 +204,51 @@ void TestPartialRectAlignment() {
     assert(!zectrix::ui::ExtractRect1bpp(frame, r, patch.data(), patch.size() - 1));
 }
 
+void TestAwayModeProtocolAndRender() {
+    assert(zectrix::proto::kCmdEnterAway == 0x02);
+    assert(zectrix::proto::kWakeButtonAway == 4);
+
+    zectrix::proto::SyncRequest req = {};
+    req.seq = 9;
+    req.wake_reason = zectrix::proto::kWakeButtonAway;
+    zectrix::proto::FinalizeRequest(req);
+
+    uint8_t req_raw[sizeof(req)];
+    std::memcpy(req_raw, &req, sizeof(req));
+    zectrix::proto::SyncRequest req_parsed = {};
+    assert(zectrix::proto::ValidateRequest(req_raw, sizeof(req_raw), req_parsed));
+    assert(req_parsed.wake_reason == zectrix::proto::kWakeButtonAway);
+
+    zectrix::proto::SyncResponse resp = {};
+    resp.seq = 9;
+    resp.cmd_flags = zectrix::proto::kCmdEnterAway;
+    zectrix::proto::FinalizeResponse(resp);
+
+    uint8_t resp_raw[sizeof(resp)];
+    std::memcpy(resp_raw, &resp, sizeof(resp));
+    zectrix::proto::SyncResponse resp_parsed = {};
+    assert(zectrix::proto::ValidateResponse(resp_raw, sizeof(resp_raw), resp_parsed));
+    assert((resp_parsed.cmd_flags & zectrix::proto::kCmdEnterAway) != 0);
+
+    zectrix::ui::DisplayState away = {};
+    away.time_valid = true;
+    away.month = 12;
+    away.day = 25;
+    away.hour = 9;
+    away.minute = 40;
+    away.battery_valid = true;
+    away.battery_pct = 84;
+    uint8_t frame[zectrix::ui::kFrameBytes];
+    zectrix::ui::RenderAwayScreen(away, frame);
+    bool has_black = false;
+    bool has_white = false;
+    for (size_t i = 0; i < sizeof(frame); ++i) {
+        if (frame[i] != 0xFF) has_black = true;
+        if (frame[i] != 0x00) has_white = true;
+    }
+    assert(has_black && has_white);
+}
+
 void TestFeelsLikeVisibility() {
     uint8_t frame_equal[zectrix::ui::kFrameBytes];
     uint8_t frame_invalid[zectrix::ui::kFrameBytes];
@@ -237,6 +282,7 @@ int main() {
     TestResponseRoundTrip();
     TestScheduler();
     TestPartialRectAlignment();
+    TestAwayModeProtocolAndRender();
     TestFeelsLikeVisibility();
     std::printf("All protocol, scheduler, and UI rect tests PASSED.\n");
     return 0;

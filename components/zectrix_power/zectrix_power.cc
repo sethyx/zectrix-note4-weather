@@ -89,6 +89,7 @@ esp_err_t ZectrixPower::InitGpio() {
     gpio_deep_sleep_hold_dis();
     rtc_gpio_deinit(kPinRtcInt);
     rtc_gpio_deinit(kPinButtonOk);
+    rtc_gpio_deinit(kPinButtonDown);
     gpio_hold_dis(kPinVbatLatch);
     gpio_hold_dis(kPinAudioI2cRail);
     gpio_hold_dis(kPinNfcPower);
@@ -257,6 +258,17 @@ bool ZectrixPower::IsDownButtonPressed() const {
     return gpio_get_level(kPinButtonDown) == 0;
 }
 
+WakeButton ZectrixPower::GetExt1WakeButton() const {
+    const uint64_t status = esp_sleep_get_ext1_wakeup_status();
+    if ((status & (1ULL << kPinButtonDown)) != 0) {
+        return WakeButton::kDown;
+    }
+    if ((status & (1ULL << kPinButtonOk)) != 0) {
+        return WakeButton::kOk;
+    }
+    return WakeButton::kNone;
+}
+
 bool ZectrixPower::WaitOkButtonHeldMs(uint32_t hold_ms) const {
     if (!IsOkButtonPressed()) {
         return false;
@@ -304,6 +316,38 @@ OkButtonAction ZectrixPower::ClassifyOkButtonWake(uint32_t boot_elapsed_ms) {
     const uint32_t total_ms =
         boot_elapsed_ms + static_cast<uint32_t>((esp_timer_get_time() - start_us) / 1000LL);
     return total_ms >= 1000 ? OkButtonAction::kMediumHold : OkButtonAction::kShortPress;
+}
+
+DownButtonAction ZectrixPower::ClassifyDownButtonWake(uint32_t boot_elapsed_ms) {
+    if (!IsDownButtonPressed()) {
+        return DownButtonAction::kShortPress;
+    }
+
+    const int64_t start_us = esp_timer_get_time();
+    bool led_shown = false;
+    while (IsDownButtonPressed()) {
+        const uint32_t held_ms =
+            boot_elapsed_ms + static_cast<uint32_t>((esp_timer_get_time() - start_us) / 1000LL);
+        if (held_ms >= 2000) {
+            // Fast 2x blink confirms Away Mode threshold reached.
+            for (int i = 0; i < 2; ++i) {
+                SetPowerLed(false);
+                vTaskDelay(pdMS_TO_TICKS(45));
+                SetPowerLed(true);
+                vTaskDelay(pdMS_TO_TICKS(45));
+            }
+            SetPowerLed(false);
+            return DownButtonAction::kLongHold;
+        }
+        if (held_ms >= 1000 && !led_shown) {
+            SetPowerLed(true);
+            led_shown = true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+
+    SetPowerLed(false);
+    return DownButtonAction::kShortPress;
 }
 
 bool ZectrixPower::ReadRtcTime(tm& out_local_tm) {
@@ -380,26 +424,97 @@ void ZectrixPower::EnterDeepSleep(uint32_t sleep_seconds,
     rtc_gpio_set_direction(kPinButtonOk, RTC_GPIO_MODE_INPUT_ONLY);
     rtc_gpio_pullup_en(kPinButtonOk);
     rtc_gpio_pulldown_dis(kPinButtonOk);
+
+    rtc_gpio_init(kPinButtonDown);
+    rtc_gpio_set_direction(kPinButtonDown, RTC_GPIO_MODE_INPUT_ONLY);
+    rtc_gpio_pullup_en(kPinButtonDown);
+    rtc_gpio_pulldown_dis(kPinButtonDown);
     vTaskDelay(pdMS_TO_TICKS(2));
 
     const int rtc_int_lvl = rtc_gpio_get_level(kPinRtcInt);
     const int btn_ok_lvl = rtc_gpio_get_level(kPinButtonOk);
+    const int btn_down_lvl = rtc_gpio_get_level(kPinButtonDown);
     const bool ext0_enabled = rtc_armed && (rtc_int_lvl == 1);
 
     if (ext0_enabled) {
         esp_sleep_enable_ext0_wakeup(kPinRtcInt, 0);
     }
+    uint64_t ext1_mask = 0;
     if (btn_ok_lvl == 1) {
-        esp_sleep_enable_ext1_wakeup_io(1ULL << kPinButtonOk, ESP_EXT1_WAKEUP_ANY_LOW);
+        ext1_mask |= (1ULL << kPinButtonOk);
+    }
+    if (btn_down_lvl == 1) {
+        ext1_mask |= (1ULL << kPinButtonDown);
+    }
+    if (ext1_mask != 0) {
+        esp_sleep_enable_ext1_wakeup_io(ext1_mask, ESP_EXT1_WAKEUP_ANY_LOW);
     }
 
     // Failsafe timer backup (+5s if RTC INT is armed so PCF8563 normally wins).
     const uint64_t timer_sec = ext0_enabled ? (clamped_sec + 5) : clamped_sec;
     esp_sleep_enable_timer_wakeup(timer_sec * 1000000ULL);
 
-    ESP_LOGI(kTag, "entering deep sleep for %us (rtc_armed=%d ext0=%d rtc_int=%d btn_ok=%d)",
+    ESP_LOGI(kTag, "entering deep sleep for %us (rtc_armed=%d ext0=%d rtc_int=%d btn_ok=%d btn_down=%d)",
              static_cast<unsigned>(clamped_sec), rtc_armed ? 1 : 0,
-             ext0_enabled ? 1 : 0, rtc_int_lvl, btn_ok_lvl);
+             ext0_enabled ? 1 : 0, rtc_int_lvl, btn_ok_lvl, btn_down_lvl);
+    vTaskDelay(pdMS_TO_TICKS(20));
+    esp_deep_sleep_start();
+}
+
+void ZectrixPower::EnterAwaySleep() {
+    if (rtc_) {
+        I2cPowerGuard rail;
+        rtc_->StopCountdownTimer();
+        rtc_->ClearTimerFlag();
+        rtc_->DisableAlarm();
+        rtc_->ClearAlarmFlag();
+    }
+
+    // Lock low-leakage sleep state on all controlled power rails.
+    SetPowerLed(false);
+    gpio_hold_dis(kPinAudioI2cRail);
+    gpio_set_level(kPinAudioI2cRail, 0);
+    gpio_hold_en(kPinAudioI2cRail);
+
+    gpio_hold_dis(kPinNfcPower);
+    gpio_set_level(kPinNfcPower, 0);
+    gpio_hold_en(kPinNfcPower);
+
+    gpio_hold_dis(kPinVbatLatch);
+    gpio_set_level(kPinVbatLatch, 1);
+    gpio_hold_en(kPinVbatLatch);
+
+    gpio_deep_sleep_hold_en();
+    vTaskDelay(pdMS_TO_TICKS(5));
+
+    // Wait briefly if OK happens to be held down before arming ANY_LOW wake.
+    while (IsOkButtonPressed()) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+
+    // Configure RTC-domain pull-ups so inputs do not float LOW during deep sleep.
+    rtc_gpio_init(kPinRtcInt);
+    rtc_gpio_set_direction(kPinRtcInt, RTC_GPIO_MODE_INPUT_ONLY);
+    rtc_gpio_pullup_en(kPinRtcInt);
+    rtc_gpio_pulldown_dis(kPinRtcInt);
+
+    rtc_gpio_init(kPinButtonOk);
+    rtc_gpio_set_direction(kPinButtonOk, RTC_GPIO_MODE_INPUT_ONLY);
+    rtc_gpio_pullup_en(kPinButtonOk);
+    rtc_gpio_pulldown_dis(kPinButtonOk);
+
+    rtc_gpio_init(kPinButtonDown);
+    rtc_gpio_set_direction(kPinButtonDown, RTC_GPIO_MODE_INPUT_ONLY);
+    rtc_gpio_pullup_en(kPinButtonDown);
+    rtc_gpio_pulldown_dis(kPinButtonDown);
+    vTaskDelay(pdMS_TO_TICKS(2));
+
+    const int btn_ok_lvl = rtc_gpio_get_level(kPinButtonOk);
+    if (btn_ok_lvl == 1) {
+        esp_sleep_enable_ext1_wakeup_io(1ULL << kPinButtonOk, ESP_EXT1_WAKEUP_ANY_LOW);
+    }
+
+    ESP_LOGI(kTag, "entering indefinite AWAY deep sleep (btn_ok=%d)", btn_ok_lvl);
     vTaskDelay(pdMS_TO_TICKS(20));
     esp_deep_sleep_start();
 }

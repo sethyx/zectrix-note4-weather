@@ -581,6 +581,53 @@ def build_scene_art_header() -> None:
         tstroke.resize((tw, th), resample=Image.Resampling.BOX), threshold=105
     )
 
+    # Suitcase artwork for Away Mode: 76 x 64 (stride = 10 bytes, 640 bytes per layer)
+    sw, sh = 76, 64
+    slw = int(2.6 * S)
+    slw_thin = int(2.0 * S)
+    body_box = (6 * S, 18 * S, 69 * S, 58 * S)
+    body_r = 7 * S
+    handle_box = (26 * S, 6 * S, 49 * S, 26 * S)
+
+    ssil = Image.new("L", (sw * S, sh * S), 0)
+    ssd = ImageDraw.Draw(ssil)
+    ssd.rounded_rectangle(body_box, radius=body_r, fill=255)
+    ssd.rounded_rectangle(handle_box, radius=5 * S, outline=255, width=slw)
+    # Little feet at bottom
+    ssd.rounded_rectangle((14 * S, 56 * S, 22 * S, 61 * S), radius=2 * S, fill=255)
+    ssd.rounded_rectangle((53 * S, 56 * S, 61 * S, 61 * S), radius=2 * S, fill=255)
+
+    sstroke = Image.new("L", (sw * S, sh * S), 0)
+    std_draw = ImageDraw.Draw(sstroke)
+    # Handle (drawn behind top edge of body)
+    std_draw.rounded_rectangle(handle_box, radius=5 * S, outline=255, width=slw)
+    # Erase interior of body behind handle bottom so handle joins cleanly
+    std_draw.rounded_rectangle(
+        (body_box[0] + slw // 2, body_box[1] + slw // 2, body_box[2] - slw // 2, body_box[3] - slw // 2),
+        radius=max(1, body_r - slw // 2),
+        fill=0,
+    )
+    # Body outline
+    std_draw.rounded_rectangle(body_box, radius=body_r, outline=255, width=slw)
+    # Two vertical luggage straps
+    std_draw.line((23 * S, 19 * S, 23 * S, 57 * S), fill=255, width=slw_thin)
+    std_draw.line((52 * S, 19 * S, 52 * S, 57 * S), fill=255, width=slw_thin)
+    # Small luggage tag hanging from right side of handle
+    std_draw.line((44 * S, 18 * S, 44 * S, 25 * S), fill=255, width=int(1.6 * S))
+    std_draw.rounded_rectangle((39 * S, 25 * S, 49 * S, 37 * S), radius=2 * S, outline=255, width=int(1.8 * S))
+    std_draw.line((42 * S, 30 * S, 46 * S, 30 * S), fill=255, width=int(1.4 * S))
+    std_draw.line((42 * S, 33 * S, 46 * S, 33 * S), fill=255, width=int(1.4 * S))
+    # Feet
+    std_draw.rounded_rectangle((14 * S, 57 * S, 22 * S, 61 * S), radius=2 * S, fill=255)
+    std_draw.rounded_rectangle((53 * S, 57 * S, 61 * S, 61 * S), radius=2 * S, fill=255)
+
+    _, _, suitcase_mask = pack_1bpp_from_alpha(
+        ssil.resize((sw, sh), resample=Image.Resampling.BOX), threshold=110
+    )
+    _, _, suitcase_stroke = pack_1bpp_from_alpha(
+        sstroke.resize((sw, sh), resample=Image.Resampling.BOX), threshold=105
+    )
+
     lines: List[str] = [
         "#pragma once",
         "",
@@ -605,13 +652,24 @@ def build_scene_art_header() -> None:
     )
     _emit_1bpp_array(lines, "kTreeMask", tree_mask)
     _emit_1bpp_array(lines, "kTreeStroke", tree_stroke)
+    lines.extend(
+        [
+            f"inline constexpr int kSuitcaseArtWidth = {sw};",
+            f"inline constexpr int kSuitcaseArtHeight = {sh};",
+            f"inline constexpr int kSuitcaseArtStride = {(sw + 7) // 8};",
+            "",
+        ]
+    )
+    _emit_1bpp_array(lines, "kSuitcaseMask", suitcase_mask)
+    _emit_1bpp_array(lines, "kSuitcaseStroke", suitcase_stroke)
     lines.extend(["}  // namespace zectrix::ui::assets", ""])
 
     out_path = OUT_DIR / "scene_art.h"
     out_path.write_text("\n".join(lines), encoding="utf-8")
     print(
         f"Generated {out_path.name}: house={hw}x{hh} ({len(house_mask)} B/layer), "
-        f"tree={tw}x{th} ({len(tree_mask)} B/layer)"
+        f"tree={tw}x{th} ({len(tree_mask)} B/layer), "
+        f"suitcase={sw}x{sh} ({len(suitcase_mask)} B/layer)"
     )
 
 

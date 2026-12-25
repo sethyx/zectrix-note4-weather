@@ -130,26 +130,50 @@ extern "C" void app_main(void) {
         g_rtc.last_rendered = {};
     }
 
-    // Check OK button: short press toggles Forecast, 1-3s syncs, >=3s enters OTA.
+    // Check wake source: returning from Away Mode, DOWN long-press (Away), or OK actions.
     bool force_sync = cold_boot;
     bool skip_sync = false;
     bool enter_ota = false;
+    bool enter_away = false;
+    bool skip_render_and_sleep = false;
     bool page_toggled = false;
 
-    if (wake_cause == ESP_SLEEP_WAKEUP_EXT1) {
-        const uint32_t boot_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000LL);
-        const auto action = power.ClassifyOkButtonWake(boot_ms);
-        ESP_LOGI(kTag, "OK button action=%d", static_cast<int>(action));
-        if (action == zectrix::power::OkButtonAction::kLongHold) {
-            enter_ota = true;
-            g_rtc.active_page = 0;
-        } else if (action == zectrix::power::OkButtonAction::kMediumHold) {
-            force_sync = true;
-            g_rtc.active_page = 0;
-        } else if (action == zectrix::power::OkButtonAction::kShortPress) {
-            g_rtc.active_page = (g_rtc.active_page == 0) ? 1 : 0;
-            page_toggled = true;
-            skip_sync = true;
+    if (!cold_boot && g_rtc.away_mode) {
+        // Waking from Away Mode (single OK press) -> immediate sync and resume Main screen.
+        g_rtc.away_mode = false;
+        g_rtc.active_page = 0;
+        g_rtc.has_rendered = false;
+        force_sync = true;
+        ESP_LOGI(kTag, "Resuming from Away Mode -> immediate sync");
+    } else if (wake_cause == ESP_SLEEP_WAKEUP_EXT1) {
+        const auto wake_btn = power.GetExt1WakeButton();
+        if (wake_btn == zectrix::power::WakeButton::kDown || power.IsDownButtonPressed()) {
+            const uint32_t boot_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000LL);
+            const auto down_act = power.ClassifyDownButtonWake(boot_ms);
+            ESP_LOGI(kTag, "DOWN button action=%d", static_cast<int>(down_act));
+            if (down_act == zectrix::power::DownButtonAction::kLongHold) {
+                enter_away = true;
+                force_sync = true;
+                g_rtc.active_page = 0;
+            } else {
+                skip_sync = true;
+                skip_render_and_sleep = true;
+            }
+        } else {
+            const uint32_t boot_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000LL);
+            const auto action = power.ClassifyOkButtonWake(boot_ms);
+            ESP_LOGI(kTag, "OK button action=%d", static_cast<int>(action));
+            if (action == zectrix::power::OkButtonAction::kLongHold) {
+                enter_ota = true;
+                g_rtc.active_page = 0;
+            } else if (action == zectrix::power::OkButtonAction::kMediumHold) {
+                force_sync = true;
+                g_rtc.active_page = 0;
+            } else if (action == zectrix::power::OkButtonAction::kShortPress) {
+                g_rtc.active_page = (g_rtc.active_page == 0) ? 1 : 0;
+                page_toggled = true;
+                skip_sync = true;
+            }
         }
     } else if (cold_boot && power.IsOkButtonPressed()) {
         const uint32_t boot_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000LL);
@@ -161,6 +185,32 @@ extern "C" void app_main(void) {
         // 30-second auto-return timer expired -> go back to Main clock screen.
         g_rtc.active_page = 0;
         page_toggled = true;
+    }
+
+    if (skip_render_and_sleep) {
+        tm local_tm = {};
+        const bool rtc_valid = power.ReadRtcTime(local_tm);
+        zectrix::sched::ScheduleConfig sched_cfg = {};
+        sched_cfg.night_start_hour = CONFIG_ZECTRIX_NIGHT_START_HOUR;
+        sched_cfg.night_end_hour = CONFIG_ZECTRIX_NIGHT_END_HOUR;
+        sched_cfg.night_clock_interval_min = CONFIG_ZECTRIX_NIGHT_CLOCK_INTERVAL_MIN;
+        sched_cfg.day_sync_interval_min =
+            g_rtc.sync_interval_min > 0 ? g_rtc.sync_interval_min
+                                        : CONFIG_ZECTRIX_SYNC_INTERVAL_MIN;
+        sched_cfg.night_sync_interval_min = CONFIG_ZECTRIX_NIGHT_SYNC_INTERVAL_MIN;
+        sched_cfg.full_refresh_every_partials = CONFIG_ZECTRIX_FULL_REFRESH_EVERY_PARTIALS;
+
+        uint32_t sleep_sec = 60;
+        bool use_rtc_alarm = false;
+        tm alarm_tm = {};
+        if (g_rtc.active_page != 0) {
+            sleep_sec = 30;
+        } else if (rtc_valid) {
+            sleep_sec = zectrix::sched::ComputeNextWakeSeconds(local_tm, sched_cfg, &alarm_tm);
+            use_rtc_alarm = sleep_sec > 255;
+        }
+        zectrix_epd_del(epd);
+        power.EnterDeepSleep(sleep_sec, use_rtc_alarm, use_rtc_alarm ? &alarm_tm : nullptr);
     }
 
     if (enter_ota) {
@@ -227,11 +277,13 @@ extern "C" void app_main(void) {
         req.battery_mv = pwr_snap.battery_mv;
         req.battery_pct = pwr_snap.battery_pct;
         req.charge_flags = BuildChargeFlags(pwr_snap);
-        req.wake_reason = cold_boot
-                              ? zectrix::proto::kWakeColdBoot
-                              : (wake_cause == ESP_SLEEP_WAKEUP_EXT1
-                                     ? zectrix::proto::kWakeButtonSync
-                                     : zectrix::proto::kWakePeriodic);
+        req.wake_reason = enter_away
+                              ? zectrix::proto::kWakeButtonAway
+                              : (cold_boot
+                                     ? zectrix::proto::kWakeColdBoot
+                                     : (wake_cause == ESP_SLEEP_WAKEUP_EXT1
+                                            ? zectrix::proto::kWakeButtonSync
+                                            : zectrix::proto::kWakePeriodic));
         req.error_flags = rtc_valid ? 0 : 1;
         req.fw_version_major_minor = zectrix::proto::PackFwVersion(kFwMajor, kFwMinor);
         zectrix::proto::FinalizeRequest(req);
@@ -282,6 +334,9 @@ extern "C" void app_main(void) {
                 ESP_LOGI(kTag, "HA switch requested OTA mode");
                 zectrix::ota::RunOtaMode(power, epd, fw_str);
                 force_full_refresh = true;
+            } else if ((r.cmd_flags & zectrix::proto::kCmdEnterAway) != 0) {
+                ESP_LOGI(kTag, "HA switch requested Away Mode");
+                enter_away = true;
             }
         } else {
             ++g_rtc.consecutive_sync_failures;
@@ -302,6 +357,28 @@ extern "C" void app_main(void) {
         next_state.minute = static_cast<uint8_t>(local_tm.tm_min);
         next_state.night_mode = zectrix::sched::IsNightHour(
             local_tm.tm_hour, sched_cfg.night_start_hour, sched_cfg.night_end_hour);
+    }
+
+    if (enter_away) {
+        g_rtc.away_mode = true;
+        g_rtc.active_page = 0;
+        g_rtc.has_rendered = false;
+        g_rtc.partials_since_full = 0;
+        g_rtc.last_rendered = next_state;
+
+        zectrix::ui::RenderAwayScreen(next_state, g_next_frame);
+        if (zectrix_epd_power_on(epd) == ESP_OK) {
+            const esp_err_t epd_err = zectrix_epd_refresh_full_1bpp(
+                epd, g_next_frame, sizeof(g_next_frame));
+            if (epd_err != ESP_OK) {
+                ESP_LOGW(kTag, "Away EPD refresh warning: %s", esp_err_to_name(epd_err));
+            } else {
+                esp_ota_mark_app_valid_cancel_rollback();
+            }
+            zectrix_epd_power_off(epd);
+        }
+        zectrix_epd_del(epd);
+        power.EnterAwaySleep();
     }
 
     const bool non_clock_changed =

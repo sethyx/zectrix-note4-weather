@@ -59,7 +59,7 @@ flowchart LR
 | `4` | 2 | `battery_mv` | Battery voltage in mV |
 | `6` | 1 | `battery_pct` | Estimated state of charge (`0..100`) |
 | `7` | 1 | `charge_flags` | Bit 0: USB present, 1: charging, 2: full, 3: battery valid |
-| `8` | 1 | `wake_reason` | `0` cold boot, `1` periodic, `2` button sync, `3` timer fallback |
+| `8` | 1 | `wake_reason` | `0` cold boot, `1` periodic, `2` button sync, `3` timer fallback, `4` button away |
 | `9` | 1 | `error_flags` | Reserved diagnostic flags |
 | `10` | 2 | `fw_version_major_minor` | `(major << 8) \| minor` |
 | `12` | 2 | `crc16` | CRC16-CCITT (`0xFFFF`, poly `0x1021`) over bytes `0..11` |
@@ -70,7 +70,7 @@ flowchart LR
 | `0` | 2 | `magic` | `0x5A34` |
 | `2` | 1 | `version` | `4` |
 | `3` | 1 | `seq` | Echoed from `SyncRequest` |
-| `4` | 1 | `cmd_flags` | Bit 0: `kCmdEnterOta`, bit 1: reserved, bit 2: night mode |
+| `4` | 1 | `cmd_flags` | Bit 0: `kCmdEnterOta`, bit 1: `kCmdEnterAway`, bit 2: night mode |
 | `5` | 1 | `weather_code` | Mapped weather icon ID (`0..11`) |
 | `6` | 1 | `sync_interval_min` | Daytime sync interval (minutes, from HA `number`) |
 | `7` | 1 | `night_clock_interval_min` | Nighttime clock interval (`60` min) |
@@ -104,6 +104,12 @@ flowchart LR
 | **Medium hold (`1–3 s`)** | Turns steady **ON** at 1 s | Release to force immediate **ESP-NOW sync** + full refresh |
 | **Long hold (`≥ 3 s`)** | Blinks **3× fast** at 3 s | Enter **Wi-Fi Push OTA** mode |
 | **Press during OTA (`≥ 200 ms`)** | Turns OFF | Cancel OTA mode and return to deep sleep |
+| **Single press in Away Mode** | None | Exit Away Mode, run immediate ESP-NOW sync, and redraw Main screen |
+
+### `DOWN` Button (`GPIO18`)
+| Press / Hold | LED Feedback (`GPIO3`) | Action |
+| :--- | :--- | :--- |
+| **Long hold (`≥ 2 s`)** | ON at 1 s, blinks **2× fast** at 2 s | Final ESP-NOW sync (turns `Away Active` ON), draw Away screen, enter indefinite deep sleep (no refreshes) |
 
 ---
 
@@ -121,7 +127,9 @@ The ESPHome bridge exposes these entities to Home Assistant:
 | `Firmware` | `text_sensor` | Reported Note4 firmware version (e.g. `v1.4`) |
 | `Last Update` | `text_sensor` (`timestamp`) | UTC ISO-8601 timestamp of the last successful ESP-NOW sync |
 | `OTA Active` | `binary_sensor` | Turns `ON` for 5 min when remote OTA is delivered |
+| `Away Active` | `binary_sensor` | Turns `ON` when Away Mode activates on device; `OFF` on resume sync |
 | `Wi-Fi OTA Mode` | `switch` | Queues OTA mode for the next ESP-NOW sync (auto-turns `OFF` on send) |
+| `Away Mode` | `switch` | Queues Away Mode for the next ESP-NOW sync (auto-turns `OFF` on send) |
 | `Sync Interval` | `number` (`min`) | Daytime ESP-NOW sync interval (`5..120`, default `30`) |
 
 #### Home Assistant Screenshot

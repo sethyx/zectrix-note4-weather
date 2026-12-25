@@ -139,6 +139,16 @@ int main(int argc, char** argv) {
     zectrix::ui::RenderForecast(forecast, frame);
     WritePbm(out_dir + "/07_forecast_screen.pbm", frame);
 
-    std::printf("Rendered 6 PBM frames into %s\n", out_dir.c_str());
+    // 7. Away Mode screen
+    zectrix::ui::DisplayState away = sunny;
+    away.day = 25;
+    away.month = 12;
+    away.hour = 9;
+    away.minute = 40;
+    away.battery_pct = 84;
+    zectrix::ui::RenderAwayScreen(away, frame);
+    WritePbm(out_dir + "/08_away_mode.pbm", frame);
+
+    std::printf("Rendered 7 PBM frames into %s\n", out_dir.c_str());
     return 0;
 }

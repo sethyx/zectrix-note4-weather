@@ -90,6 +90,8 @@ void RenderForecast(const DisplayState& state, uint8_t out_frame[kFrameBytes]);
 
 void RenderOtaScreen(const OtaScreenState& state, uint8_t out_frame[kFrameBytes]);
 
+void RenderAwayScreen(const DisplayState& state, uint8_t out_frame[kFrameBytes]);
+
 void RenderWeatherIconSheet(uint8_t out_frame[kFrameBytes]);
 
 bool ExtractRect1bpp(const uint8_t frame[kFrameBytes],

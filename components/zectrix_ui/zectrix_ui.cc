@@ -1032,6 +1032,63 @@ void RenderOtaScreen(const OtaScreenState& state, uint8_t out_frame[kFrameBytes]
                             "curl --data-binary @build/zectrix_weather.bin <url>", true);
 }
 
+void RenderAwayScreen(const DisplayState& state, uint8_t out_frame[kFrameBytes]) {
+    Canvas1bpp canvas(out_frame);
+    canvas.ClearWhite();
+
+    // Top status bar matching Home & Garden / Forecast
+    constexpr int kTopTextY = 9;
+    canvas.DrawText(assets::kFontUi13, 14, kTopTextY, "AWAY MODE", true);
+
+    char bat_buf[12] = {};
+    FormatBatteryLabel(state.battery_valid, state.charging, state.charge_full,
+                       state.battery_pct, bat_buf, sizeof(bat_buf));
+    const int bat_text_w = canvas.MeasureText(assets::kFontUi13, bat_buf);
+    int right_x = kPanelWidth - 14 - bat_text_w;
+    canvas.DrawText(assets::kFontUi13, right_x, kTopTextY, bat_buf, true);
+
+    right_x -= 31;
+    canvas.DrawBatteryIcon(right_x, kTopTextY,
+                           state.charge_full ? 100 : state.battery_pct,
+                           state.battery_valid || state.charge_full,
+                           state.charging);
+
+    canvas.DottedHLine(12, kPanelWidth - 13, 29, 2, true);
+
+    // Centered suitcase vector art with subtle halftone drop shadow
+    const int sx = (kPanelWidth - assets::kSuitcaseArtWidth) / 2;
+    constexpr int kSuitcaseY = 68;
+    canvas.BlitHalftoneBitmap1bpp(sx + 3, kSuitcaseY + 3,
+                                  assets::kSuitcaseArtWidth, assets::kSuitcaseArtHeight,
+                                  assets::kSuitcaseMask);
+    canvas.BlitBitmap1bpp(sx, kSuitcaseY,
+                          assets::kSuitcaseArtWidth, assets::kSuitcaseArtHeight,
+                          assets::kSuitcaseMask, false);
+    canvas.BlitBitmap1bpp(sx, kSuitcaseY,
+                          assets::kSuitcaseArtWidth, assets::kSuitcaseArtHeight,
+                          assets::kSuitcaseStroke, true);
+
+    // Heading & since timestamp
+    canvas.DrawTextCentered(assets::kFontUi18, kPanelWidth / 2, 152, "AWAY", true);
+
+    char since_buf[48] = {};
+    if (state.time_valid) {
+        std::snprintf(since_buf, sizeof(since_buf), "Since %02u %s  %02u:%02u",
+                      static_cast<unsigned>(state.day),
+                      MonthShort(state.month),
+                      static_cast<unsigned>(state.hour),
+                      static_cast<unsigned>(state.minute));
+    } else {
+        std::snprintf(since_buf, sizeof(since_buf), "Sleeping to save battery");
+    }
+    canvas.DrawTextCentered(assets::kFontUi15, kPanelWidth / 2, 182, since_buf, true);
+
+    // Bottom footer
+    canvas.DottedHLine(16, kPanelWidth - 17, 258, 2, true);
+    canvas.DrawTextCentered(assets::kFontUi13, kPanelWidth / 2, 271,
+                            "Press OK to resume", true);
+}
+
 void RenderWeatherIconSheet(uint8_t out_frame[kFrameBytes]) {
     Canvas1bpp canvas(out_frame);
     canvas.ClearWhite();

@@ -36,7 +36,7 @@ enum class WeatherCode : uint8_t {
 enum CmdFlags : uint8_t {
     kCmdNone = 0,
     kCmdEnterOta = 1 << 0,
-    // bit 1 reserved
+    kCmdEnterAway = 1 << 1,
     kCmdNightModeEnabled = 1 << 2,
 };
 
@@ -53,6 +53,7 @@ enum WakeReasonCode : uint8_t {
     kWakePeriodic = 1,
     kWakeButtonSync = 2,
     kWakeTimerFallback = 3,
+    kWakeButtonAway = 4,
 };
 
 struct __attribute__((packed)) SyncRequest {

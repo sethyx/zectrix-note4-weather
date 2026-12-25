@@ -89,6 +89,7 @@ espnow:
             const uint16_t bat_mv = (uint16_t) data[4] | ((uint16_t) data[5] << 8);
             const uint8_t bat_pct = data[6];
             const uint8_t charge_flags = data[7];
+            const uint8_t wake_reason = data[8];
             const uint16_t fw_packed = (uint16_t) data[10] | ((uint16_t) data[11] << 8);
 
             const bool usb_present = (charge_flags & 0x01) != 0;
@@ -117,8 +118,8 @@ espnow:
             id(zectrix_fw_version).publish_state(fw_buf);
 
             // Build 67-byte v4 SyncResponse (header + sensors + wind + 5 hourly + 3 daily + next_sun + CRC16).
-            // Cache cmd_flags per seq (for 5 s) so ESP-NOW retries keep kCmdEnterOta
-            // instead of clearing it on attempt 2+ after attempt 1's reply was dropped.
+            // Cache cmd_flags per seq (for 5 s) so ESP-NOW retries keep kCmdEnterOta /
+            // kCmdEnterAway instead of clearing them on attempt 2+ after a dropped reply.
             const uint32_t now_ms = millis();
             const bool is_retry =
                 (id(zectrix_pending_seq) == (int) seq) &&
@@ -129,16 +130,44 @@ espnow:
               cmd_flags = (uint8_t) id(zectrix_pending_cmd_flags);
               ESP_LOGD("zectrix", "Retry seq=%u, reusing cmd_flags=0x%02X", seq, cmd_flags);
             } else {
-              if (id(zectrix_ota_switch).state) {
+              if (wake_reason == 4) {
+                // Device initiated Away Mode via DOWN long press.
+                if (id(zectrix_away_switch).state) {
+                  id(zectrix_away_switch).turn_off();
+                }
+                if (id(zectrix_ota_window_timer).is_running()) {
+                  id(zectrix_ota_window_timer).stop();
+                }
+                if (!id(zectrix_ota_active).has_state() || id(zectrix_ota_active).state) {
+                  id(zectrix_ota_active).publish_state(false);
+                }
+                id(zectrix_away_active).publish_state(true);
+              } else if (id(zectrix_ota_switch).state) {
                 cmd_flags |= 0x01;  // kCmdEnterOta
                 id(zectrix_ota_switch).turn_off();
                 id(zectrix_ota_window_timer).execute();
+                if (!id(zectrix_away_active).has_state() || id(zectrix_away_active).state) {
+                  id(zectrix_away_active).publish_state(false);
+                }
+              } else if (id(zectrix_away_switch).state) {
+                cmd_flags |= 0x02;  // kCmdEnterAway
+                id(zectrix_away_switch).turn_off();
+                if (id(zectrix_ota_window_timer).is_running()) {
+                  id(zectrix_ota_window_timer).stop();
+                }
+                if (!id(zectrix_ota_active).has_state() || id(zectrix_ota_active).state) {
+                  id(zectrix_ota_active).publish_state(false);
+                }
+                id(zectrix_away_active).publish_state(true);
               } else {
                 if (id(zectrix_ota_window_timer).is_running()) {
                   id(zectrix_ota_window_timer).stop();
                 }
                 if (!id(zectrix_ota_active).has_state() || id(zectrix_ota_active).state) {
                   id(zectrix_ota_active).publish_state(false);
+                }
+                if (!id(zectrix_away_active).has_state() || id(zectrix_away_active).state) {
+                  id(zectrix_away_active).publish_state(false);
                 }
               }
               id(zectrix_pending_seq) = (int) seq;
@@ -471,6 +500,11 @@ binary_sensor:
     id: zectrix_ota_active
     device_class: running
 
+  - platform: template
+    name: "Zectrix Note4 Away Active"
+    id: zectrix_away_active
+    icon: "mdi:bag-suitcase-outline"
+
 script:
   - id: zectrix_ota_window_timer
     mode: restart
@@ -520,6 +554,13 @@ switch:
   - platform: template
     name: "Zectrix Note4 Wi-Fi OTA Mode"
     id: zectrix_ota_switch
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+
+  - platform: template
+    name: "Zectrix Note4 Away Mode"
+    id: zectrix_away_switch
+    icon: "mdi:bag-suitcase"
     optimistic: true
     restore_mode: ALWAYS_OFF
 

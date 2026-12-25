@@ -27,6 +27,18 @@ inline constexpr gpio_num_t kPinI2cSda = GPIO_NUM_47;
 inline constexpr gpio_num_t kPinI2cScl = GPIO_NUM_48;
 inline constexpr uint8_t kRtcI2cAddr = 0x51;
 
+enum class WakeButton : uint8_t {
+    kNone = 0,
+    kOk,
+    kDown,
+};
+
+enum class DownButtonAction : uint8_t {
+    kNone = 0,
+    kShortPress,
+    kLongHold,  // >= 2 s: enter Away Mode
+};
+
 enum class OkButtonAction : uint8_t {
     kNone = 0,
     kShortPress,  // < 1 s: toggle Main <-> Forecast screen
@@ -64,8 +76,10 @@ public:
     bool IsOkButtonPressed() const;
     bool IsUpButtonPressed() const;
     bool IsDownButtonPressed() const;
+    WakeButton GetExt1WakeButton() const;
     bool WaitOkButtonHeldMs(uint32_t hold_ms) const;
     OkButtonAction ClassifyOkButtonWake(uint32_t boot_elapsed_ms);
+    DownButtonAction ClassifyDownButtonWake(uint32_t boot_elapsed_ms);
 
     bool ReadRtcTime(tm& out_local_tm);
     bool WriteRtcTime(const tm& local_tm);
@@ -74,6 +88,8 @@ public:
     [[noreturn]] void EnterDeepSleep(uint32_t sleep_seconds,
                                      bool use_rtc_alarm,
                                      const tm* alarm_tm);
+
+    [[noreturn]] void EnterAwaySleep();
 
     [[noreturn]] void Shutdown();
 

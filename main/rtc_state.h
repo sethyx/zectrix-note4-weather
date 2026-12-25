@@ -13,6 +13,7 @@ struct PersistentRtcState {
     bool has_rendered;
     uint8_t seq;
     uint8_t active_page;  // 0 = Main, 1 = Forecast
+    bool away_mode;
     uint8_t sync_interval_min;
     uint8_t night_clock_interval_min;
     uint8_t consecutive_sync_failures;
